@@ -104,6 +104,10 @@ pub trait LedBackend: Send + Sync {
     }
     fn show(&self, frame: &[u8]) -> Result<()>;
 
+    fn show_ring_off(&self, frame: &[u8]) -> Result<()> {
+        self.show(frame)
+    }
+
     fn restore_ring_trigger(&self) -> Result<()> {
         Ok(())
     }
@@ -1236,7 +1240,7 @@ impl Led {
         let frame = vec![0; count * 3];
         task::spawn_blocking(move || {
             match zone {
-                LedZone::Ring => backend.show(&frame)?,
+                LedZone::Ring => backend.show_ring_off(&frame)?,
                 LedZone::Logo => backend.show_logo(&frame)?,
             }
             match zone {
