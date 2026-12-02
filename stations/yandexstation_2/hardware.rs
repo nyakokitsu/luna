@@ -72,27 +72,17 @@ impl Framebuffer {
     fn encode(&self, frame: &[u8]) -> Vec<u8> {
         let mut pixels = Vec::with_capacity(self.frame_bytes);
         for led in frame.chunks_exact(3) {
+            // Physical channel tests on Station 2 confirmed RGB byte order.
+            pixels.extend_from_slice(led);
             if self.bytes_per_pixel == 4 {
-                // Retail .50 FBIOGET_VSCREENINFO: R=16, G=8, B=0, A=24.
-                // Little-endian packed pixels therefore contain B, G, R, X.
-                pixels.extend_from_slice(&[led[2], led[1], led[0]]);
-            } else {
-                pixels.extend_from_slice(led);
-            }
-            // 32-bpp framebuffers keep one unused high byte per pixel.
-            if self.bytes_per_pixel == 4 {
-                pixels.push(0xff);
+                // A nonzero high byte lights the white channel on retail
+                // Station 2 hardware. The API takes only RGB values.
+                pixels.push(0);
             }
         }
         pixels
     }
-}
-
-impl LedBackend for Framebuffer {
-    fn calibration_preview_unavailable_reason(&self) -> Option<&'static str> {
-        Some("Native Station 2 RGBW ownership is not qualified for independent LED preview")
-    }
-    fn show(&self, frame: &[u8]) -> Result<()> {
+    fn write_frame(&self, frame: &[u8], switch_off: bool) -> Result<()> {
         if frame.len() != LED_COUNT * 3 {
             bail!("unexpected Station 2 LED frame length {}", frame.len());
         }
@@ -107,17 +97,41 @@ impl LedBackend for Framebuffer {
                 .chunks_exact(self.bytes_per_pixel)
                 .any(|pixel| pixel[..3].iter().any(|value| *value != 0))
         {
-            *last = None;
             bail!("Station 2 framebuffer belongs to firmware or another indicator");
         }
         let pixels = self.encode(frame);
-        if ours && current == pixels {
+        if !switch_off && ours && current == pixels {
             return Ok(());
         }
         file.write_all_at(&pixels, 0)
             .context("write Station 2 framebuffer")?;
+        if switch_off && self.bytes_per_pixel == 4 {
+            // The LED controller can keep showing the previous image even
+            // when the framebuffer already reads black. Resend after a short
+            // delay only if the firmware has not taken over in the meantime.
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            file.read_exact_at(&mut current, 0)?;
+            if current == pixels {
+                file.write_all_at(&pixels, 0)
+                    .context("refresh the Station 2 off frame")?;
+            }
+        }
         *last = Some(pixels);
         Ok(())
+    }
+}
+
+impl LedBackend for Framebuffer {
+    fn calibration_preview_unavailable_reason(&self) -> Option<&'static str> {
+        Some("Native Station 2 RGBW ownership is not qualified for independent LED preview")
+    }
+
+    fn show(&self, frame: &[u8]) -> Result<()> {
+        self.write_frame(frame, false)
+    }
+
+    fn show_ring_off(&self, frame: &[u8]) -> Result<()> {
+        self.write_frame(frame, true)
     }
 }
 
@@ -182,8 +196,23 @@ mod tests {
         backend.show(&frame).unwrap();
         let written = fs::read(&fb).unwrap();
         assert_eq!(written.len(), LED_COUNT * 4);
-        assert_eq!(&written[..4], &[30, 20, 10, 0xff]);
-        assert_eq!(&written[LED_COUNT * 4 - 4..], &[30, 20, 10, 0xff]);
+        assert_eq!(&written[..4], &[10, 20, 30, 0]);
+        assert_eq!(&written[LED_COUNT * 4 - 4..], &[10, 20, 30, 0]);
+        cleanup(&fb);
+    }
+
+    #[test]
+    fn switches_off_all_four_bytes_at_32_bpp() {
+        let (fb, size, depth) = fixture("off32", "89,1", "32");
+        let backend = open(&fb, &size, &depth).unwrap();
+        let lit = vec![42u8; LED_COUNT * 3];
+        backend.show(&lit).unwrap();
+        backend.show_ring_off(&vec![0; LED_COUNT * 3]).unwrap();
+        assert_eq!(fs::read(&fb).unwrap(), vec![0; LED_COUNT * 4]);
+        let before = fs::metadata(&fb).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        backend.show_ring_off(&vec![0; LED_COUNT * 3]).unwrap();
+        assert!(fs::metadata(&fb).unwrap().modified().unwrap() > before);
         cleanup(&fb);
     }
 
