@@ -49,6 +49,13 @@ fn hue([r, g, b]: [f64; 3]) -> Option<(i64, f64)> {
     };
     Some(((60. * v).round() as i64 + 360, peak)).map(|(h, p)| (h % 360, p))
 }
+fn matches_palette(p: &Value, owner: &str, color: &Value, floor: f64) -> bool {
+    p[MARK].as_str() == Some(owner)
+        && p["color"] == *color
+        && ["minimal_brightness", "minimal_mapped_brightness"]
+            .iter()
+            .all(|key| p[*key].as_f64().is_some_and(|v| (v - floor).abs() < 0.0001))
+}
 pub(super) fn set(rgb: Option<[f64; 3]>) -> Result<bool> {
     let owner = owner();
     ensure!(!owner.is_empty(), "missing owner");
@@ -62,11 +69,17 @@ pub(super) fn set(rgb: Option<[f64; 3]>) -> Result<bool> {
     let mut signal = Vec::new();
     if let Some((h, peak)) = desired {
         let p = &mut cfg["polar_shining"];
+        let color = json!({"type":"pairs","color_pairs":[{"first":h,"second":h}]});
+        let floor = (0.75 * peak).min(1.);
+        // Reading back the current preset is the heartbeat. Firmware need not
+        // acknowledge an identical write, and applying it restarts the renderer.
+        if owned && matches_palette(p, &owner, &color, floor) {
+            return Ok(true);
+        }
         let obj = p.as_object_mut().context("missing polar preset")?;
         obj.remove("full_music_album_palette");
         p[MARK] = json!(owner);
-        p["color"] = json!({"type":"pairs","color_pairs":[{"first":h,"second":h}]});
-        let floor = (0.75 * peak).min(1.);
+        p["color"] = color;
         p["minimal_brightness"] = json!(floor);
         p["minimal_mapped_brightness"] = json!(floor);
         let extra = serde_json::to_vec(&json!({"type":"polar_shining","preset":p}))?;
@@ -116,6 +129,7 @@ pub(super) fn session() -> Result<()> {
     port("spectrogram_animation")?;
     let mut lease = None;
     let mut previous = None;
+    let mut confirmed = false;
     let mut check = Instant::now();
     let mut input = io::stdin().lock();
     loop {
@@ -139,13 +153,50 @@ pub(super) fn session() -> Result<()> {
             }
         }
         if lease.is_some() && (check <= Instant::now() || rgb != previous) {
-            if !set(rgb).unwrap_or(false) {
-                lease = None;
+            match set(rgb) {
+                Ok(active) => {
+                    confirmed = active;
+                    if !active {
+                        lease = None;
+                    }
+                }
+                Err(_) => {
+                    // A missed status frame is not a request to restore idle.
+                    // Keep the guard; a later read can confirm or relinquish it.
+                    confirmed = false;
+                    if rgb.is_none() {
+                        lease = None;
+                    }
+                }
             }
             previous = rgb;
             check = Instant::now() + Duration::from_secs(2);
         }
-        writeln!(io::stdout().lock(), "{}", lease.is_some())?;
+        writeln!(io::stdout().lock(), "{}", confirmed)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matching_heartbeat_requires_the_owned_color_and_both_floors() {
+        let owner = "test.player";
+        let color = json!({"type":"pairs","color_pairs":[{"first":193,"second":193}]});
+        let mut preset =
+            json!({"color":color,"minimal_brightness":0.45,"minimal_mapped_brightness":0.45000002});
+        preset[MARK] = json!(owner);
+        assert!(matches_palette(&preset, owner, &color, 0.45));
+        assert!(!matches_palette(&preset, "other", &color, 0.45));
+        assert!(!matches_palette(
+            &preset,
+            owner,
+            &json!({"type":"random"}),
+            0.45
+        ));
+        preset["minimal_mapped_brightness"] = json!(0.0);
+        assert!(!matches_palette(&preset, owner, &color, 0.45));
+    }
 }
