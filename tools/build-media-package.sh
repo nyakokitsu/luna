@@ -19,11 +19,10 @@ PY
 )
 set -- $entry
 triple=$1 manifest=$2 binary=$3
-case "$triple" in aarch64-*) arch=arm64;; armv7-*) arch=arm;; *) exit 2;; esac
 cargo build --release --locked --target "$triple" --manifest-path "$manifest" --bin "$binary"
 output="$PWD/target/yam/$platform"
 helpers="$PWD/target/media/$platform"
-media-output/build.sh "$arch" "$helpers" "$platform"
+media-output/pcm/build.sh "$helpers"
 mkdir -p "$output"
 # Cross linkers may leave holes in an ELF. The station YAM accepts regular
 # tar members, not GNU sparse members. Materialize the exact bytes for packing.
@@ -32,7 +31,7 @@ copy_executable() {
     chmod 0755 "$2"
 }
 copy_executable "${CARGO_TARGET_DIR:-target}/$triple/release/$binary" "$output/luna"
-for name in luna-media-io luna-pcm-armhf luna-pcm-arm64; do
+for name in luna-pcm-armhf luna-pcm-arm64; do
     copy_executable "$helpers/$name" "$output/$name"
 done
 version=$(sed -n 's/^version: //p' yam.yaml)

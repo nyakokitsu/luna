@@ -4763,11 +4763,7 @@ async fn run_binary(
         // A trusted binary plugin receives the media ABI of this Luna installation.
         command.env_remove("LUNA_MEDIA_IO");
         if manifest.permissions.iter().any(|p| p == "audio") {
-            if let Some(helper) = std::env::current_exe()
-                .ok()
-                .and_then(|path| path.parent().map(|bin| bin.join("luna-media-io")))
-                .filter(|path| path.is_file())
-            {
+            if let Ok(helper) = std::env::current_exe() {
                 command.env("LUNA_MEDIA_IO", helper);
             }
         }
@@ -6904,8 +6900,15 @@ pub fn run() -> Result<()> {
     run_with_station(None)
 }
 
+pub fn run_with_station(station: Option<StationSpec>) -> Result<()> {
+    if let Some(result) = crate::media_output::dispatch(station.map(|s| s.model)) {
+        return result;
+    }
+    run_gateway(station)
+}
+
 #[tokio::main]
-pub async fn run_with_station(station: Option<StationSpec>) -> Result<()> {
+async fn run_gateway(station: Option<StationSpec>) -> Result<()> {
     let counters = crate::telemetry::Counters::default();
     tracing_subscriber::registry()
         .with(EnvFilter::new("info"))

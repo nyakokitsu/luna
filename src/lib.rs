@@ -4,6 +4,7 @@ mod clock_text;
 mod gateway;
 mod identity;
 mod instance;
+mod media_output;
 mod mesh;
 mod native_clock;
 mod owner;

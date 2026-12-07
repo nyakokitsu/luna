@@ -5,7 +5,6 @@ description: Luna - удобный и понятный фреймворк для
 provides: [luna-yam-binary-host, luna-binary-dependencies-v1]
 targets: [bergamot, cucumber, mango, orion, pickle, plum, yandexmicro, yandexmidi, yandexmini, yandexmini_2, yandexplum, yandexstation_2]
 files:
-  bin/luna-media-io: target/yam/$YAM_TARGET/luna-media-io
   bin/luna-pcm-armhf: target/yam/$YAM_TARGET/luna-pcm-armhf
   bin/luna-pcm-arm64: target/yam/$YAM_TARGET/luna-pcm-arm64
   bin/luna: target/yam/$YAM_TARGET/luna
