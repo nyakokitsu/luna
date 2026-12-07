@@ -99,6 +99,13 @@ fn remember(id: &str) -> Result<()> {
     }
     Ok(result?)
 }
+// mediad appends its session identifier as a query parameter to our loopback URL.
+// Compare the entire path, so a different recording never matches this session.
+fn is_recording_request(method: &str, target: &str, path: &str) -> bool {
+    let requested_path = target.split_once('?').map_or(target, |(path, _)| path);
+    matches!(method, "GET" | "HEAD") && requested_path == path
+}
+
 fn serve_file(
     s: &mut TcpStream,
     path: &str,
@@ -113,7 +120,7 @@ fn serve_file(
     r.read_line(&mut line)?;
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or("").to_owned();
-    if !matches!(&*method, "GET" | "HEAD") || parts.next() != Some(path) {
+    if !is_recording_request(&method, parts.next().unwrap_or(""), path) {
         s.write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")?;
         return Ok(());
     }
@@ -453,4 +460,24 @@ pub(super) fn track(args: &[String]) -> Result<()> {
         session.last,
         session.done,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn firmware_query_does_not_change_the_recording_path() {
+        let path = "/owned.mp3";
+        assert!(is_recording_request("GET", path, path));
+        assert!(is_recording_request("HEAD", "/owned.mp3?vsid=active", path));
+        assert!(is_recording_request("GET", "/owned.mp3?vsid=active", path));
+        assert!(!is_recording_request(
+            "GET",
+            "/other.mp3?path=/owned.mp3",
+            path
+        ));
+        assert!(!is_recording_request("GET", "/owned.mp3/extra", path));
+        assert!(!is_recording_request("POST", path, path));
+    }
 }

@@ -242,7 +242,15 @@ fn main_mode(op: &str, args: &[String], model: Option<&str>) -> Result<()> {
     match op {
         "capabilities" => println!(
             "{}",
-            json!({"api":1,"decode":Path::new(&format!("{Q}/maind")).is_file() || find("mpg123").is_some() || client(Path::new(&format!("{Q}/libs/libquasar_gstreamer.so"))).is_ok(),"pcm_now":immediate_pcm(model).is_ok(),"native_configured":port("audioclient").is_ok(),"clocked_pcm":find("aplay").is_some_and(|p|client(&p).is_ok()),"music_palette_configured":port("spectrogram_animation").is_ok()})
+            json!({
+                "api": 1,
+                "decode": Path::new(&format!("{Q}/maind")).is_file() || find("mpg123").is_some() ||
+                    client(Path::new(&format!("{Q}/libs/libquasar_gstreamer.so"))).is_ok(),
+                "pcm_now": immediate_pcm(model).is_ok(),
+                "native_configured": port("audioclient").is_ok(),
+                "clocked_pcm": find("aplay").is_some_and(|p| client(&p).is_ok()),
+                "music_palette_configured": port("spectrogram_animation").is_ok(),
+            })
         ),
         "decode" => return decode(),
         "pcm" | "pcm-now" => return pcm(args, op == "pcm-now", model),
