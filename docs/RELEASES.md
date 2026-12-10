@@ -35,17 +35,40 @@ node tools/sign-release.mjs verify dist/release/SHA256SUMS \
 
 ## Сборка релиза
 
-Локальный `tools/release.sh` (он исключён из Git) делает всё сам, если задан
-путь к ключу:
+Локальный `tools/release.sh` (он исключён из Git и есть только у владельца
+ключа) делает всё сам. Версию он берёт из `yam.yaml`, тег — `v<версия>`,
+ключ — из `LUNA_UPDATE_KEY_FILE`:
 
 ```sh
-LUNA_UPDATE_KEY_FILE=~/.config/luna/update-key.pem tools/release.sh --update
+export LUNA_UPDATE_KEY_FILE=~/.config/luna/update-key.pem
+tools/release.sh release        # сборка, GitHub-релиз и YAM
 ```
 
-Скрипт выводит публичный ключ, собирает станции с
-`LUNA_RELEASE_VERSION=<версия>`, добавляет версию в `manifest.json`, включает
-`manifest.json` в `SHA256SUMS`, подписывает файл и прикладывает
-`SHA256SUMS.sig` к GitHub-релизу.
+Отдельные шаги запускаются по одному, если нужно повторить только часть:
+
+```sh
+tools/release.sh build          # сборка, manifest.json, SHA256SUMS, подпись
+tools/release.sh github         # только GitHub-релиз из dist/release/
+tools/release.sh yam            # только пакеты YAM из target/yam/
+tools/release.sh list           # версия, цели и что уже собрано
+```
+
+`release` и `github` принимают `--draft`, `--notes FILE`, `--skip-github` и
+`--skip-yam`. `yam` принимает список целей; без него публикуются все цели из
+`yam.yaml`. Для YAM нужны `YAM_PROFILES`, `YAM_PUBLISH_TOKEN` и
+`YAM_AUTHOR_KEY_FILE`.
+
+Версию `release` поднимает сам: если тег `v<версия>` уже есть на GitHub или
+версия уже лежит в реестре, он прибавляет единицу к patch, пишет её в
+`yam.yaml`, все `Cargo.toml` и `Cargo.lock`, коммитит `release Luna <версия>` и
+пушит. Ручной подъём — `tools/release.sh bump patch|minor|major`, отмена
+автоподъёма — `--no-bump`.
+
+`build` выводит публичный ключ, собирает станции с
+`LUNA_RELEASE_VERSION=<версия>` и `LUNA_UPDATE_PUBLIC_KEY`, добавляет версию в
+`manifest.json`, включает `manifest.json` и ассеты в `SHA256SUMS`, подписывает
+файл и раскладывает тот же бинарник по `target/yam/<цель>/luna` для пакетов
+YAM.
 
 При ручной сборке ключ и версия передаются переменными окружения:
 

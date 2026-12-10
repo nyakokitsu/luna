@@ -1,8 +1,10 @@
 /target/
 /dist/
 
-# Local release helper; do not publish it.
+# Local release helpers; do not publish them.
 /tools/release.sh
+/tools/yam.sh
+/tools/setup-build-host.sh
 /.luna-last-release
 
 # Local statistics collector for stats.x-servers.ru; never published.
