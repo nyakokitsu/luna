@@ -50,7 +50,20 @@ fn client(elf: &Path) -> Result<PathBuf> {
         183 => "arm64",
         _ => bail!("unsupported firmware ABI"),
     };
-    let path = env::current_exe()?.with_file_name(format!("luna-pcm-{abi}"));
+    // A YAM package keeps the native clients in share/luna/: the registry
+    // checks every bin/ ELF against the target architecture, and one package
+    // ships both ABI clients. Manual installs put them next to the executable.
+    let exe = env::current_exe()?;
+    let name = format!("luna-pcm-{abi}");
+    let beside = exe.with_file_name(&name);
+    let path = if beside.is_file() {
+        beside
+    } else {
+        exe.parent()
+            .and_then(Path::parent)
+            .map(|root| root.join("share/luna").join(&name))
+            .unwrap_or(beside)
+    };
     ensure!(path.is_file(), "missing firmware client");
     Ok(path)
 }
