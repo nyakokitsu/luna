@@ -1,6 +1,6 @@
 [package]
 name = "luna-mango"
-version = "0.2.41"
+version = "0.2.42"
 edition = "2021"
 
 [[bin]]
