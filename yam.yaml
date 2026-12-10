@@ -1,23 +1,15 @@
 name: yam/luna
-version: 0.2.39
+version: 0.2.40
 license: MIT
 description: Luna - удобный и понятный фреймворк для разработчиков модов. С его помощью вы можете не беспокоится о том, будет ли работать ваш мод на той или иной станции.
 provides: [luna-yam-binary-host, luna-binary-dependencies-v1]
-targets: [yandexmini, yandexmicro, yandexmini_2, yandexmini3, yandexmidi, yandexplum, yandexstation_2, pickle, mango, orion]
+targets: [bergamot, cucumber, mango, orion, pickle, plum, yandexmicro, yandexmidi, yandexmini, yandexmini_2, yandexplum, yandexstation_2]
 files:
-  bin/luna: target/$YAM_TRIPLE/release/luna
+  bin/luna-pcm-armhf: target/yam/$YAM_TARGET/luna-pcm-armhf
+  bin/luna-pcm-arm64: target/yam/$YAM_TARGET/luna-pcm-arm64
+  bin/luna: target/yam/$YAM_TARGET/luna
   bin/luna-postinstall: tools/luna-postinstall.sh
-  bin/luna-universal: target/$YAM_TRIPLE/release/luna-universal
-  bin/luna-yandexmini: target/$YAM_TRIPLE/release/luna-yandexmini
-  bin/luna-yandexmicro: target/$YAM_TRIPLE/release/luna-yandexmicro
-  bin/luna-yandexmini_2: target/$YAM_TRIPLE/release/luna-yandexmini_2
-  bin/luna-yandexmini3: target/$YAM_TRIPLE/release/luna-yandexmini3
-  bin/luna-yandexmidi: target/$YAM_TRIPLE/release/luna-yandexmidi
-  bin/luna-yandexplum: target/$YAM_TRIPLE/release/luna-yandexplum
-  bin/luna-yandexstation_2: target/$YAM_TRIPLE/release/luna-yandexstation_2
-  bin/luna-mango: target/$YAM_TRIPLE/release/luna-mango
-  bin/luna-yandexstation_3: target/$YAM_TRIPLE/release/luna-yandexstation_3
-  bin/luna-pickle: target/$YAM_TRIPLE/release/luna-pickle
+  share/luna/licenses/media-output.txt: media-output/LICENSE
   share/luna/web/: web/
 postinstall: [bin/luna-postinstall]
 services:
