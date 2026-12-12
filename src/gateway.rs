@@ -56,6 +56,8 @@ mod providers;
 mod quasar_volume;
 #[path = "volume_io.rs"]
 mod volume_io;
+#[path = "wifi_radio.rs"]
+mod wifi_radio;
 #[path = "yam_binary.rs"]
 mod yam_binary;
 #[path = "yam_lua.rs"]
@@ -81,6 +83,8 @@ struct Args {
 
 #[derive(Subcommand)]
 enum RuntimeCommand {
+    /// Print a read-only Wi-Fi hardware report as JSON without starting the runtime.
+    RadioReport,
     /// Read, set or clear the optional room label without starting the runtime.
     Room {
         value: Option<String>,
@@ -5921,6 +5925,19 @@ async fn device_metadata(a: &App) -> Result<DeviceMetadata> {
         uptime_s: a.started.elapsed().as_secs(),
     })
 }
+// Keep file hashing off the runtime threads. The blocking task owns the
+// permit so a disconnected caller cannot start overlapping scans.
+async fn get_wifi_radio() -> Result<Json<serde_json::Value>, StatusCode> {
+    static BUSY: Mutex<()> = Mutex::const_new(());
+    let guard = BUSY.try_lock().map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    task::spawn_blocking(move || {
+        let _guard = guard;
+        Json(wifi_radio::scan())
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
 async fn get_device(State(a): State<App>) -> Result<Json<DeviceMetadata>, ApiError> {
     Ok(Json(device_metadata(&a).await?))
 }
@@ -6917,6 +6934,10 @@ async fn run_gateway(station: Option<StationSpec>) -> Result<()> {
         .init();
     let mut args = Args::parse();
     match args.command.take() {
+        Some(RuntimeCommand::RadioReport) => {
+            println!("{}", wifi_radio::scan());
+            return Ok(());
+        }
         Some(RuntimeCommand::Room { value, clear }) => {
             let mutating = clear || value.is_some();
             let room = if mutating {
@@ -7281,6 +7302,7 @@ async fn run_gateway(station: Option<StationSpec>) -> Result<()> {
             .route("/api/mesh", get(get_mesh).put(put_mesh))
             .route("/api/mesh/main", put(put_mesh_main))
             .route("/api/device", get(get_device).put(put_device))
+            .route("/api/wifi/radio", get(get_wifi_radio))
             .route("/api/room", get(get_room).put(put_room))
             .route("/api/sensors", get(get_sensors))
             .route("/api/bluetooth/status", get(get_bluetooth_status))
@@ -7521,6 +7543,9 @@ fn panel_request_allowed(panel: &str, permissions: &[String], method: &Method, p
         )
     {
         return true;
+    }
+    if path == "/api/wifi/radio" {
+        return read && permissions.iter().any(|p| p == "wifi.info");
     }
     if *method == Method::POST && path == "/api/http" {
         return true;
@@ -7903,6 +7928,31 @@ mod tests {
         let post = Method::POST;
         let none: Vec<String> = vec!["web".into()];
         let led: Vec<String> = vec!["web".into(), "led".into()];
+        let wifi = vec!["web".into(), "wifi.info".into()];
+        assert!(panel_request_allowed(
+            "x.page",
+            &wifi,
+            &get,
+            "/api/wifi/radio"
+        ));
+        assert!(!panel_request_allowed(
+            "x.page",
+            &none,
+            &get,
+            "/api/wifi/radio"
+        ));
+        assert!(!panel_request_allowed(
+            "x.page",
+            &wifi,
+            &post,
+            "/api/wifi/radio"
+        ));
+        assert!(!panel_request_allowed(
+            "x.page",
+            &wifi,
+            &get,
+            "/api/wifi/radio/other"
+        ));
         // What the AirPlay panel (permissions = ["web"]) calls today.
         for (method, path) in [
             (&get, "/api/device"),

@@ -85,6 +85,7 @@ Luna вставляет в начало `<head>` страницы небольш
 Через мост доступны:
 
 - чтение `GET /api/device`, `/api/plugins`, `/api/custom-web`, `/api/media`;
+- `GET /api/wifi/radio` — только с правом `wifi.info`, без изменения сети;
 - свой пакет и пакеты того же YAM-пространства имён (`airplay.panel` →
   `airplay.*`): `POST …/invoke`, `…/stop`, `…/service/start|enable|disable`,
   `GET …/logs`;
