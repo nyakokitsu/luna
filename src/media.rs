@@ -3,7 +3,7 @@
 use super::*;
 use std::collections::VecDeque;
 use std::io::ErrorKind;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex as StdMutex, Weak};
 
 const SPEECH_HUB_CAPACITY: usize = 256;
@@ -15,16 +15,40 @@ struct HubEvent {
     seq: u64,
     speech: Option<serde_json::Value>,
     raw: Option<serde_json::Value>,
-    final_event: bool,
+    received: Instant,
+    connection: u64,
 }
 
 struct SpeechHubInner {
     tx: tokio::sync::broadcast::Sender<HubEvent>,
-    phase: StdMutex<Option<String>>,
-    history: StdMutex<VecDeque<HubEvent>>,
-    next_seq: AtomicU64,
+    state: StdMutex<SpeechState>,
     started: AtomicBool,
     stop: AtomicBool,
+}
+
+// Subscription boundaries, history and the broadcast tail move atomically.
+// The first state belongs to a connection, not to each new listener.
+#[derive(Default)]
+struct SpeechState {
+    phase: Option<String>,
+    history: VecDeque<HubEvent>,
+    seq: u64,
+    connection: u64,
+    seen_state: bool,
+}
+
+impl SpeechHubInner {
+    fn state(&self) -> std::sync::MutexGuard<'_, SpeechState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn disconnected(&self) {
+        let mut state = self.state();
+        state.phase = None;
+        state.history.clear();
+        state.seen_state = false;
+        state.connection += 1;
+    }
 }
 
 #[derive(Clone)]
@@ -70,9 +94,7 @@ impl SpeechHub {
         Self {
             inner: Arc::new(SpeechHubInner {
                 tx,
-                phase: StdMutex::new(None),
-                history: StdMutex::new(VecDeque::new()),
-                next_seq: AtomicU64::new(0),
+                state: StdMutex::new(SpeechState::default()),
                 started: AtomicBool::new(false),
                 stop: AtomicBool::new(false),
             }),
@@ -88,14 +110,16 @@ impl SpeechHub {
     }
 
     fn subscription(&self, mode: SpeechMode) -> SpeechSubscription {
-        let rx = self.inner.tx.subscribe();
+        let (rx, last_seq) = {
+            let state = self.inner.state();
+            (self.inner.tx.subscribe(), state.seq)
+        };
         self.ensure_reader();
         SpeechSubscription {
             rx,
             hub: Arc::clone(&self.inner),
             mode,
-            initial: true,
-            last_seq: 0,
+            last_seq,
             pending: VecDeque::new(),
         }
     }
@@ -124,17 +148,18 @@ pub(crate) struct SpeechSubscription {
     rx: tokio::sync::broadcast::Receiver<HubEvent>,
     hub: Arc<SpeechHubInner>,
     mode: SpeechMode,
-    initial: bool,
     last_seq: u64,
-    pending: VecDeque<serde_json::Value>,
+    pending: VecDeque<HubEvent>,
 }
 
 impl SpeechSubscription {
     pub(crate) async fn next(&mut self) -> Result<Option<serde_json::Value>> {
         let deadline = tokio::time::Instant::now() + SPEECH_POLL_TIMEOUT;
         loop {
-            if let Some(event) = self.pending.pop_front() {
-                return Ok(Some(self.finish(event)));
+            while let Some(event) = self.pending.pop_front() {
+                if let Some(value) = self.event_for(&event, false) {
+                    return Ok(Some(value));
+                }
             }
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             if left.is_zero() {
@@ -148,7 +173,7 @@ impl SpeechSubscription {
                     }
                 }
                 Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
-                    self.recover_lagged(false)
+                    self.recover_lagged()
                 }
                 Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => return Ok(None),
                 Err(_) => return Ok(self.phase_snapshot()),
@@ -163,8 +188,10 @@ impl SpeechSubscription {
     ) -> Result<Option<serde_json::Value>> {
         let deadline = Instant::now() + timeout;
         loop {
-            if let Some(event) = self.pending.pop_front() {
-                return Ok(Some(event));
+            while let Some(event) = self.pending.pop_front() {
+                if let Some(value) = self.event_for(&event, final_only) {
+                    return Ok(Some(value));
+                }
             }
             match self.rx.try_recv() {
                 Ok(event) => {
@@ -174,7 +201,7 @@ impl SpeechSubscription {
                     }
                 }
                 Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
-                    self.recover_lagged(final_only)
+                    self.recover_lagged()
                 }
                 Err(tokio::sync::broadcast::error::TryRecvError::Closed) => return Ok(None),
                 Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {}
@@ -188,6 +215,11 @@ impl SpeechSubscription {
     }
 
     fn event_for(&self, event: &HubEvent, final_only: bool) -> Option<serde_json::Value> {
+        if event.received.elapsed() > ALICE_STREAM_LEASE
+            || event.connection != self.hub.state().connection
+        {
+            return None;
+        }
         match self.mode {
             SpeechMode::Runtime => event.speech.clone(),
             SpeechMode::Internal => {
@@ -200,53 +232,45 @@ impl SpeechSubscription {
         }
     }
 
-    fn finish(&mut self, mut event: serde_json::Value) -> serde_json::Value {
-        if self.mode == SpeechMode::Runtime
-            && self.initial
-            && event.get("initial_snapshot").is_none()
-        {
-            self.initial = false;
-            event["initial_snapshot"] = serde_json::json!(true);
-        }
-        event
-    }
-
-    fn recover_lagged(&mut self, final_only: bool) {
-        let missed: Vec<HubEvent> = {
-            let history = self.hub.history.lock().unwrap_or_else(|e| e.into_inner());
-            history
+    fn recover_lagged(&mut self) {
+        // Tokio positions a lagged receiver at the *oldest retained* item.
+        // Move to the tail under the publisher lock so the same final cannot
+        // arrive once from history and again from the broadcast queue.
+        let state = self.hub.state();
+        self.rx = self.hub.tx.subscribe();
+        self.pending.extend(
+            state
+                .history
                 .iter()
-                .filter(|event| event.seq > self.last_seq && event.final_event)
-                .cloned()
-                .collect()
-        };
-        for event in missed {
-            self.last_seq = self.last_seq.max(event.seq);
-            if let Some(value) = self.event_for(&event, final_only) {
-                self.pending.push_back(value);
-            }
-        }
+                .filter(|e| e.seq > self.last_seq && e.received.elapsed() <= ALICE_STREAM_LEASE)
+                .cloned(),
+        );
+        self.last_seq = state.seq;
         if self.mode == SpeechMode::Runtime {
-            if let Some(snapshot) = self.phase_snapshot() {
-                self.pending.push_back(snapshot);
+            if let Some(phase) = state.phase.as_ref() {
+                self.pending.push_back(HubEvent {
+                    seq: state.seq,
+                    received: Instant::now(),
+                    connection: state.connection,
+                    speech: Some(Self::snapshot(phase)),
+                    raw: None,
+                });
             }
         }
     }
 
     fn phase_snapshot(&self) -> Option<serde_json::Value> {
-        let phase = self
-            .hub
-            .phase
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()?;
-        Some(serde_json::json!({
+        self.hub.state().phase.as_deref().map(Self::snapshot)
+    }
+
+    fn snapshot(phase: &str) -> serde_json::Value {
+        serde_json::json!({
             "phase": phase,
             "request_id": "",
             "transcript": "",
             "final": false,
             "initial_snapshot": false
-        }))
+        })
     }
 }
 
@@ -286,12 +310,16 @@ fn speech_hub_reader(hub: Weak<SpeechHubInner>) {
                 }
             };
         backoff = Duration::from_millis(250);
-        if drain_speech_hub(stream, &hub).is_err() {
-            if let Some(hub) = hub.upgrade() {
-                *hub.phase.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            }
-        }
+        // EOF is a clean read but invalidates the last phase just like a reset.
+        read_connection(stream, &hub);
         sleep_hub_backoff(&hub, &mut backoff);
+    }
+}
+
+fn read_connection(stream: TcpStream, hub: &Weak<SpeechHubInner>) {
+    let _ = drain_speech_hub(stream, hub);
+    if let Some(hub) = hub.upgrade() {
+        hub.disconnected();
     }
 }
 
@@ -315,7 +343,14 @@ fn drain_speech_hub(mut stream: TcpStream, hub: &Weak<SpeechHubInner>) -> Result
         match stream.read(&mut bytes) {
             Ok(0) => return Ok(()),
             Ok(n) => buffered.extend_from_slice(&bytes[..n]),
-            Err(error) if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {}
+            Err(error) if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                if let Some(inner) = hub.upgrade() {
+                    inner
+                        .state()
+                        .history
+                        .retain(|e| e.received.elapsed() <= ALICE_STREAM_LEASE);
+                }
+            }
             Err(error) => return Err(error.into()),
         }
         if buffered.len() > IPC_MAX_FRAME_SIZE + 4 {
@@ -328,39 +363,39 @@ fn publish_speech_frame(hub: &Weak<SpeechHubInner>, frame: &[u8]) {
     let Some(hub) = hub.upgrade() else {
         return;
     };
-    let speech = speech_event(frame).ok().flatten();
+    let mut speech = speech_event(frame).ok().flatten();
     let raw = decode_ipc_event("aliced", frame).ok().flatten();
     if speech.is_none() && raw.is_none() {
         return;
     }
-    if let Some(event) = &speech {
-        if event["phase"] != "recognition" {
-            *hub.phase.lock().unwrap_or_else(|e| e.into_inner()) =
-                event["phase"].as_str().map(str::to_owned);
+    let mut state = hub.state();
+    if let Some(event) = &mut speech {
+        let is_state = event["phase"] != "recognition";
+        event["initial_snapshot"] = serde_json::json!(is_state && !state.seen_state);
+        if is_state {
+            state.seen_state = true;
+            state.phase = event["phase"].as_str().map(str::to_owned);
         }
     }
     let final_event = raw.as_ref().and_then(|e| e["final"].as_bool()) == Some(true)
         || speech.as_ref().and_then(|e| e["final"].as_bool()) == Some(true);
-    let seq = hub.next_seq.fetch_add(1, Ordering::SeqCst);
-    if final_event {
-        let mut history = hub.history.lock().unwrap_or_else(|e| e.into_inner());
-        history.push_back(HubEvent {
-            seq,
-            speech: speech.clone(),
-            raw: raw.clone(),
-            final_event,
-        });
-        while history.len() > SPEECH_HUB_HISTORY {
-            history.pop_front();
-        }
-    }
-    let _ = hub.tx.send(HubEvent {
-        seq,
+    state.seq += 1;
+    let event = HubEvent {
+        seq: state.seq,
+        received: Instant::now(),
+        connection: state.connection,
         speech,
         raw,
-        final_event,
-    });
+    };
+    if final_event {
+        state.history.push_back(event.clone());
+        while state.history.len() > SPEECH_HUB_HISTORY {
+            state.history.pop_front();
+        }
+    }
+    let _ = hub.tx.send(event);
 }
+
 fn speech_event(frame: &[u8]) -> Result<Option<serde_json::Value>> {
     let frame = normalize_ipc_message(frame)?;
     // Local command spotters do not emit AliceState. They send a separate
@@ -621,4 +656,101 @@ async fn native_action(
     })
     .await??;
     Ok(Json(serde_json::json!({"submitted":true})))
+}
+
+#[cfg(test)]
+mod speech_hub_tests {
+    use super::*;
+    use std::net::TcpListener;
+    fn frame(phase: u8, final_event: bool) -> Vec<u8> {
+        let mut state = vec![8, phase];
+        if final_event {
+            push_bytes(&mut state, 2, "хватит".as_bytes());
+            push_bytes(&mut state, 7, b"test-id");
+            let mut asr = vec![16, 1];
+            push_bytes(&mut asr, 1, "хватит".as_bytes());
+            push_bytes(&mut state, 15, &asr);
+        }
+        let mut msg = vec![];
+        push_bytes(&mut msg, 3, &state);
+        msg
+    }
+    fn send(sock: &mut TcpStream, p: &[u8]) {
+        sock.write_all(&(p.len() as i32).to_le_bytes()).unwrap();
+        sock.write_all(p).unwrap();
+    }
+    #[tokio::test]
+    async fn clean_eof_invalidates_phase_for_all_listeners() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let h = SpeechHub::local();
+        h.inner.started.store(true, Ordering::SeqCst);
+        let mut a = h.subscribe();
+        let mut m = h.subscribe();
+        let mut client = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (stream, _) = l.accept().unwrap();
+        let reader = Arc::downgrade(&h.inner);
+        let task = std::thread::spawn(move || {
+            read_connection(stream, &reader);
+        });
+        send(&mut client, &frame(2, true));
+        let first = a.next().await.unwrap().unwrap();
+        let second = m.next().await.unwrap().unwrap();
+        assert_eq!(first, second);
+        assert_eq!(first["final"], true);
+        assert_eq!(first["initial_snapshot"], true);
+        drop(client);
+        task.join().unwrap();
+        assert!(a.phase_snapshot().is_none());
+        assert!(m.phase_snapshot().is_none());
+    }
+    #[tokio::test]
+    async fn initial_state_is_marked_once_per_connection() {
+        let h = SpeechHub::local();
+        h.inner.started.store(true, Ordering::SeqCst);
+        let mut a = h.subscribe();
+        publish_speech_frame(&Arc::downgrade(&h.inner), &frame(3, true));
+        let event = a.next().await.unwrap().unwrap();
+        assert_eq!(event["initial_snapshot"], true);
+        let mut late = h.subscribe();
+        publish_speech_frame(&Arc::downgrade(&h.inner), &frame(2, true));
+        assert_eq!(
+            late.next().await.unwrap().unwrap()["initial_snapshot"],
+            false
+        );
+        h.inner.disconnected();
+        publish_speech_frame(&Arc::downgrade(&h.inner), &frame(3, true));
+        assert_eq!(a.next().await.unwrap().unwrap()["initial_snapshot"], true);
+    }
+    #[tokio::test]
+    async fn lag_delivers_a_final_only_once() {
+        let h = SpeechHub::local();
+        h.inner.started.store(true, Ordering::SeqCst);
+        let mut a = h.subscribe();
+        for i in 0..260 {
+            publish_speech_frame(&Arc::downgrade(&h.inner), &frame(3, i == 259));
+        }
+        let event = a.next().await.unwrap().unwrap();
+        assert_eq!(event["final"], true);
+        assert_eq!(event["initial_snapshot"], false);
+        let snapshot = a.next().await.unwrap().unwrap();
+        assert_eq!(snapshot["final"], false);
+        assert_eq!(snapshot["phase"], "busy");
+        assert!(a.rx.is_empty());
+        assert!(a.pending.is_empty());
+    }
+    #[tokio::test]
+    async fn history_starts_at_subscription() {
+        let h = SpeechHub::local();
+        h.inner.started.store(true, Ordering::SeqCst);
+        let _old = h.subscribe();
+        let w = Arc::downgrade(&h.inner);
+        publish_speech_frame(&w, &frame(0, false));
+        publish_speech_frame(&w, &frame(3, true));
+        let mut a = h.subscribe_internal();
+        for _ in 0..257 {
+            publish_speech_frame(&w, &frame(0, false));
+        }
+        let got = a.next_blocking(Duration::from_millis(100), true).unwrap();
+        assert!(got.is_none());
+    }
 }
