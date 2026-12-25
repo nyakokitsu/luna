@@ -307,22 +307,20 @@ async fn run(led: Arc<Led>, id: String) {
     let speech_led = led.clone();
     let speech_id = id.clone();
     let speech = tokio::spawn(async move {
-        let reader = Arc::new(std::sync::Mutex::new(media::SpeechReader::default()));
+        let reader = Arc::new(tokio::sync::Mutex::new(
+            media::SpeechHub::default().subscribe(),
+        ));
         loop {
-            let reader = reader.clone();
-            let result = task::spawn_blocking(move || {
-                reader
-                    .lock()
-                    .map_err(|_| anyhow!("speech lock poisoned"))?
-                    .next()
-            })
-            .await;
+            let result = {
+                let mut guard = reader.lock().await;
+                guard.next().await
+            };
             let mut p = speech_led.panel_preview.lock().await;
             if p.id.as_deref() != Some(&speech_id) || !p.active() {
                 break;
             }
             p.idle_until = match result {
-                Ok(Ok(Some(value))) if value["phase"] == "idle" => {
+                Ok(Some(value)) if value["phase"] == "idle" => {
                     Some(Instant::now() + Duration::from_secs(2))
                 }
                 _ => None,
@@ -440,6 +438,7 @@ mod tests {
             plugins: Arc::new(Mutex::new(manager)),
             runtime_tokens: Arc::new(Mutex::new(HashMap::new())),
             speech_readers: Arc::new(Mutex::new(HashMap::new())),
+            speech_hub: media::SpeechHub::default(),
             alice_readers: Arc::new(Mutex::new(HashMap::new())),
             speech_claims: Arc::new(Mutex::new(HashMap::new())),
             providers: Arc::new(Mutex::new(providers::Broker::default())),

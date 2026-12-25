@@ -1020,8 +1020,8 @@ struct App {
     clock: Option<Arc<dyn ClockBackend>>,
     plugins: Arc<Mutex<PluginManager>>,
     runtime_tokens: Arc<Mutex<HashMap<String, String>>>,
-    speech_readers:
-        Arc<Mutex<HashMap<String, (String, Arc<std::sync::Mutex<media::SpeechReader>>)>>>,
+    speech_readers: Arc<Mutex<HashMap<String, (String, Arc<Mutex<media::SpeechSubscription>>)>>>,
+    speech_hub: media::SpeechHub,
     speech_claims: Arc<Mutex<HashMap<String, (String, String, String, Instant, bool)>>>,
     alice_readers:
         Arc<Mutex<HashMap<String, (String, Arc<std::sync::Mutex<alice_input::AliceReader>>)>>>,
@@ -3322,6 +3322,11 @@ fn ipc_next(service: &str, timeout_ms: u64) -> Result<Option<serde_json::Value>>
     if timeout_ms > 60_000 {
         bail!("IPC timeout is limited to 60 seconds")
     }
+    if service == "aliced" {
+        return media::global_hub()
+            .subscribe_internal()
+            .next_blocking(Duration::from_millis(timeout_ms.max(1)), false);
+    }
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
     let endpoint = ipc_endpoint(service)?;
     let Some(mut stream) = connect_ipc(endpoint, deadline)? else {
@@ -3341,153 +3346,60 @@ fn ipc_next(service: &str, timeout_ms: u64) -> Result<Option<serde_json::Value>>
     Ok(None)
 }
 
-/// How long an idle aliced event stream stays open for the next poll. Short
-/// polls issued back to back then see events that arrive between them; a
-/// caller that comes back later starts a fresh stream and never receives an
-/// old phrase. Matches the idle window of the runtime speech reader.
+/// How long an idle internal speech subscription stays open for the next poll.
+/// Short polls issued back to back then see events that arrive between them; a
+/// caller that comes back later starts at the tail and never receives an old
+/// phrase. The speech hub owns the only connection to aliced.
 const ALICE_STREAM_LEASE: Duration = Duration::from_secs(3);
 
-/// One event stream shared by /api/alice/command and /api/alice/speech.
-/// aliced ties events to the connection and does not replay them, so closing
-/// the stream after every poll drops anything said before the next poll.
-struct AliceStream {
-    endpoint: SocketAddr,
-    stream: TcpStream,
-    /// Bytes of a frame that a timed-out poll had only partly read.
-    buffered: Vec<u8>,
-    idle_since: Instant,
-}
-
-static ALICE_STREAM: std::sync::Mutex<Option<AliceStream>> = std::sync::Mutex::new(None);
-
-impl AliceStream {
-    fn next_frame(&mut self, deadline: Instant) -> Result<Option<Vec<u8>>> {
-        loop {
-            if self.buffered.len() >= 4 {
-                let size = ipc_frame_length(self.buffered[..4].try_into()?)?;
-                if self.buffered.len() >= size + 4 {
-                    let frame = self.buffered[4..size + 4].to_vec();
-                    self.buffered.drain(..size + 4);
-                    validate_quasar_message(&frame)?;
-                    return Ok(Some(frame));
-                }
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Ok(None);
-            }
-            self.stream.set_read_timeout(Some(left))?;
-            let mut bytes = [0u8; 4096];
-            match self.stream.read(&mut bytes) {
-                Ok(0) => bail!("Alice IPC disconnected"),
-                Ok(count) => self.buffered.extend_from_slice(&bytes[..count]),
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                    ) =>
-                {
-                    return Ok(None)
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
-    }
-}
+/// One subscription shared by /api/alice/command and /api/alice/speech.
+static ALICE_STREAM: std::sync::Mutex<Option<(media::SpeechSubscription, Instant)>> =
+    std::sync::Mutex::new(None);
 
 fn wait_alice_speech_on(
-    slot: &mut Option<AliceStream>,
-    endpoint: SocketAddr,
+    slot: &mut Option<(media::SpeechSubscription, Instant)>,
     deadline: Instant,
     final_only: bool,
 ) -> Result<Option<serde_json::Value>> {
-    if slot.as_ref().is_some_and(|open| {
-        open.endpoint != endpoint || open.idle_since.elapsed() > ALICE_STREAM_LEASE
-    }) {
+    if slot
+        .as_ref()
+        .is_some_and(|(_, idle)| idle.elapsed() > ALICE_STREAM_LEASE)
+    {
         *slot = None;
     }
-    let mut retried = false;
-    loop {
-        let reused = slot.is_some();
-        if slot.is_none() {
-            let Some(stream) = connect_ipc(endpoint, deadline)? else {
-                return Ok(None);
-            };
-            *slot = Some(AliceStream {
-                endpoint,
-                stream,
-                buffered: Vec::new(),
-                idle_since: Instant::now(),
-            });
-        }
-        let open = slot.as_mut().expect("stream was just opened");
-        let frame = open.next_frame(deadline);
-        open.idle_since = Instant::now();
-        match frame {
-            Ok(Some(frame)) => match decode_ipc_event("aliced", &frame) {
-                Ok(Some(event))
-                    if !final_only
-                        || event.get("final").and_then(serde_json::Value::as_bool)
-                            == Some(true) =>
-                {
-                    return Ok(Some(event))
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    *slot = None;
-                    return Err(error);
-                }
-            },
-            Ok(None) => return Ok(None),
-            Err(error) => {
-                *slot = None;
-                // A kept stream can go stale (aliced restarted): reconnect once.
-                if reused && !retried {
-                    retried = true;
-                    continue;
-                }
-                return Err(error);
-            }
-        }
+    if slot.is_none() {
+        *slot = Some((media::global_hub().subscribe_internal(), Instant::now()));
     }
+    let (subscription, idle) = slot.as_mut().expect("subscription was just opened");
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let event = subscription.next_blocking(remaining, final_only)?;
+    *idle = Instant::now();
+    Ok(event)
 }
 
-/// Wait for the next speech event from aliced. BetterYAM's command listener
-/// accepts both voice and command events and matches the transcript itself.
 fn wait_alice_speech(timeout_ms: u64, final_only: bool) -> Result<Option<serde_json::Value>> {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
-    let endpoint = ipc_endpoint("aliced")?;
     match ALICE_STREAM.try_lock() {
-        Ok(mut slot) => wait_alice_speech_on(&mut slot, endpoint, deadline, final_only),
+        Ok(mut slot) => wait_alice_speech_on(&mut slot, deadline, final_only),
         Err(std::sync::TryLockError::Poisoned(poisoned)) => {
             let mut slot = poisoned.into_inner();
             *slot = None;
-            wait_alice_speech_on(&mut slot, endpoint, deadline, final_only)
+            wait_alice_speech_on(&mut slot, deadline, final_only)
         }
-        // Another poll already owns the shared stream: use a private one so
-        // concurrent clients never wait for each other.
+        // Another poll already owns the shared cursor: use a private
+        // subscription so concurrent clients never wait for each other.
         Err(std::sync::TryLockError::WouldBlock) => {
-            wait_alice_speech_on(&mut None, endpoint, deadline, final_only)
+            let mut private = Some((media::global_hub().subscribe_internal(), Instant::now()));
+            wait_alice_speech_on(&mut private, deadline, final_only)
         }
     }
 }
 
-/// Same as wait_alice_speech on a new connection that is closed afterwards.
+/// Same as wait_alice_speech on a subscription that starts at the tail.
 fn wait_alice_speech_fresh(timeout_ms: u64, final_only: bool) -> Result<Option<serde_json::Value>> {
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Ok(None);
-        }
-        let event = ipc_next("aliced", remaining.as_millis().min(60_000) as u64)?;
-        let Some(event) = event else {
-            return Ok(None);
-        };
-        if !final_only || event.get("final").and_then(serde_json::Value::as_bool) == Some(true) {
-            return Ok(Some(event));
-        }
-    }
+    media::global_hub()
+        .subscribe_internal()
+        .next_blocking(Duration::from_millis(timeout_ms.max(1)), final_only)
 }
 
 fn clock_time(value: &str, brightness: u8) -> Result<()> {
@@ -7098,6 +7010,7 @@ async fn run_gateway(station: Option<StationSpec>) -> Result<()> {
         )?)),
         runtime_tokens: Arc::new(Mutex::new(HashMap::new())),
         speech_readers: Arc::new(Mutex::new(HashMap::new())),
+        speech_hub: media::SpeechHub::default(),
         alice_readers: Arc::new(Mutex::new(HashMap::new())),
         speech_claims: Arc::new(Mutex::new(HashMap::new())),
         providers: Arc::new(Mutex::new(providers::Broker::default())),
@@ -7680,25 +7593,20 @@ fn phase_metadata(event: serde_json::Value) -> serde_json::Value {
 
 fn owner_phase_router() -> Router {
     async fn phase(
-        State(reader): State<Arc<std::sync::Mutex<media::SpeechReader>>>,
+        State(reader): State<Arc<Mutex<media::SpeechSubscription>>>,
     ) -> Result<Json<serde_json::Value>, ApiError> {
-        let value = task::spawn_blocking(move || -> Result<serde_json::Value> {
-            let mut reader = reader
-                .lock()
-                .map_err(|_| anyhow!("speech reader unavailable"))?;
-            Ok(reader
-                .next()?
-                .map(phase_metadata)
-                .unwrap_or_else(|| serde_json::json!({"phase":"unknown","initial_snapshot":true})))
-        })
-        .await
-        .context("phase reader task failed")??;
+        let mut reader = reader.lock().await;
+        let value = reader
+            .next()
+            .await?
+            .map(phase_metadata)
+            .unwrap_or_else(|| serde_json::json!({"phase":"unknown","initial_snapshot":true}));
         Ok(Json(value))
     }
     Router::new()
         .route("/api/owner/phase", get(phase))
-        .with_state(Arc::new(std::sync::Mutex::new(
-            media::SpeechReader::default(),
+        .with_state(Arc::new(Mutex::new(
+            media::SpeechHub::default().subscribe(),
         )))
 }
 
@@ -8457,6 +8365,7 @@ mod tests {
             });
             std::env::set_var("LUNA_ALICED_ADDR", address.to_string());
             reset_alice_stream();
+            media::reset_global_hub();
             Self {
                 clients,
                 _serial: serial,
@@ -8479,6 +8388,7 @@ mod tests {
         fn drop(&mut self) {
             std::env::remove_var("LUNA_ALICED_ADDR");
             reset_alice_stream();
+            media::reset_global_hub();
         }
     }
 
@@ -8539,7 +8449,9 @@ mod tests {
             let long = scope.spawn(|| wait_alice_speech(2_000, true));
             aliced.wait_clients(1);
             let other = scope.spawn(|| wait_alice_speech(2_000, true));
-            aliced.wait_clients(2);
+            // The second poll uses a private broadcast subscription, not a
+            // second aliced connection.
+            std::thread::sleep(Duration::from_millis(100));
             aliced.emit(&aliced_final_frame("both"));
             assert_eq!(long.join().unwrap().unwrap().unwrap()["transcript"], "both");
             assert_eq!(
@@ -8943,6 +8855,7 @@ mod lifecycle_tests {
             plugins: Arc::new(Mutex::new(manager)),
             runtime_tokens: Arc::new(Mutex::new(HashMap::new())),
             speech_readers: Arc::new(Mutex::new(HashMap::new())),
+            speech_hub: media::SpeechHub::default(),
             alice_readers: Arc::new(Mutex::new(HashMap::new())),
             speech_claims: Arc::new(Mutex::new(HashMap::new())),
             providers: Arc::new(Mutex::new(providers::Broker::default())),
