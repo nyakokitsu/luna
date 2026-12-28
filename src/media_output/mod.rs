@@ -120,6 +120,40 @@ fn pcm(args: &[String], now: bool, model: Option<&str>) -> Result<()> {
     };
     Err(c.exec().into())
 }
+// A downloaded ADTS file can be decoded by the small firmware client.
+// Check two complete, consistent AAC-LC frames without moving the shared FD.
+// Unknown containers and MP3 retain the original decoder order.
+fn adts_lc(input: &File, len: u64) -> bool {
+    use std::os::unix::fs::FileExt;
+    let mut pos = 0;
+    let mut config = None;
+    for _ in 0..2 {
+        let mut h = [0; 7];
+        if input.read_exact_at(&mut h, pos).is_err()
+            || h[0] != 0xff
+            || h[1] & 0xf6 != 0xf0
+            || h[2] >> 6 != 1
+            || (h[2] >> 2) & 15 > 12
+            || h[6] & 3 != 0
+        {
+            return false;
+        }
+        let channels = (h[2] & 1) << 2 | h[3] >> 6;
+        let current = (h[2], channels);
+        if !(1..=2).contains(&channels) || config.is_some_and(|c| c != current) {
+            return false;
+        }
+        config = Some(current);
+        let size = (u64::from(h[3] & 3) << 11) | (u64::from(h[4]) << 3) | u64::from(h[5] >> 5);
+        let header = if h[1] & 1 == 0 { 9 } else { 7 };
+        if size <= header || pos + size > len {
+            return false;
+        }
+        pos += size;
+    }
+    true
+}
+
 fn decode() -> Result<()> {
     use std::os::unix::net::UnixStream;
     let input = owned_fd(3)?;
@@ -128,7 +162,12 @@ fn decode() -> Result<()> {
         m.is_file() && (1..=32 << 20).contains(&m.len()),
         "invalid recording"
     );
-    for backend in ["maind", "mpg123", "firmware"] {
+    let backends = if adts_lc(&input, m.len()) {
+        ["firmware", "maind", "mpg123"]
+    } else {
+        ["maind", "mpg123", "firmware"]
+    };
+    for backend in backends {
         let (mut reader, writer) = UnixStream::pair()?;
         let mut c = match backend {
             "mpg123" => {
@@ -412,4 +451,40 @@ fn guard(op: &str, id: Option<&str>, fd: Option<i32>) -> Result<std::process::Ch
         }
     }
     Ok(c.spawn()?)
+}
+
+#[cfg(test)]
+mod aac_tests {
+    use super::*;
+    use std::io::{Seek, SeekFrom};
+
+    #[test]
+    fn adts_probe_is_bounded_and_preserves_input_position() {
+        let name = std::ffi::CString::new("adts-test").unwrap();
+        let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(fd >= 0);
+        let mut f = unsafe { File::from_raw_fd(fd) };
+        let frame = [0xff, 0xf1, 0x50, 0x80, 1, 0x9f, 0xfc, 0, 1, 2, 3, 4];
+        let mut data = frame.repeat(2);
+        f.write_all(&data).unwrap();
+        assert!(adts_lc(&f, 24));
+        assert!(!adts_lc(&f, 23));
+        assert_eq!(f.stream_position().unwrap(), 24);
+        for (index, bad) in [
+            (0, 0),
+            (1, 0xfb),
+            (2, 0x7c),
+            (4, 0),
+            (6, 0xfd),
+            (14, 0x4c),
+            (15, 0),
+        ] {
+            let old = data[index];
+            data[index] = bad;
+            f.seek(SeekFrom::Start(0)).unwrap();
+            f.write_all(&data).unwrap();
+            assert!(!adts_lc(&f, 24), "index {index}");
+            data[index] = old;
+        }
+    }
 }
