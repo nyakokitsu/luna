@@ -56,6 +56,10 @@ int decode_firmware(void) {
         if (!register_plugin) return 1;
         register_plugin();
     }
+    // Some firmware builds also export qtdemux. Keep elementary streams
+    // working when that optional plugin is absent.
+    void (*register_mp4)(void) = dlsym(library, "gst_plugin_isomp4_register");
+    if (register_mp4) register_mp4();
     GError *error = NULL;
     GstElement *pipeline = call_gst_parse_launch(
         "filesrc location=/proc/self/fd/3 ! decodebin ! audioconvert ! audioresample ! "
