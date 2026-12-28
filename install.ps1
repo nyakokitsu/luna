@@ -213,6 +213,7 @@ echo "Luna removed"
     }
 
     Write-Stage "Скачиваем метаданные релиза"
+    Add-Type -AssemblyName System.Net.Http
     Get-RemoteFile "$url/manifest.json" "$temp/manifest.json" "manifest.json"
     Get-RemoteFile "$url/SHA256SUMS" "$temp/SHA256SUMS" "SHA256SUMS"
     $manifest = Get-Content "$temp/manifest.json" -Raw | ConvertFrom-Json
