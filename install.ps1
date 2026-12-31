@@ -197,6 +197,12 @@ try {
         $remoteText = @'
 set -eu
 root="$LUNA_ROOT"; init=/etc/init.d/S99luna
+if [ -e "$init" ] || [ -L "$init" ]; then
+  if [ -L "$init" ] || [ ! -f "$init" ] || ! grep -Fqx '# Managed by Luna' "$init"; then
+    echo "refusing to remove $init: not managed by the standalone installer" >&2
+    exit 1
+  fi
+fi
 if [ -x "$init" ]; then "$init" stop || true; fi
 rm -f "$init" "$root/bin/luna" "$root/bin/luna.previous" "$root/luna.pid"
 echo "Luna removed"

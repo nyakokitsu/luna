@@ -57,6 +57,11 @@ jobs:
       - name: Installer station detection
         run: python3 tests/install_detection.py
 
+      - name: YAM installers (offline, simulated ADB)
+        run: |
+          python3 tests/install_yam.py
+          pwsh -NoProfile -File tests/install_yam.ps1
+
       - name: Read-only installation
         run: python3 tests/readonly_install.py
 
