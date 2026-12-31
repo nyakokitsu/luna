@@ -14,10 +14,11 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 MANAGED = "#!/bin/sh\n# Managed by Luna YAM package\nset -eu\nlisten='{}'\n"
 VENDOR_LIB = "/system/vendor/quasar/libs/libasound.so.2"
+SYSTEM_LIB = "/usr/lib/libasound.so.2"
 STUB = '#!/bin/sh\nprintf "%s\\n" "{} $*" >>"$LUNA_TEST/calls"\nexit 0\n'
 
 
-def run(existing=None, env_listen=None, rootfs="ro", linked=False):
+def run(existing=None, env_listen=None, rootfs="ro", linked=False, vendor=True, system=False):
     script = (ROOT / "tools/luna-postinstall.sh").read_text()
     with tempfile.TemporaryDirectory(prefix="luna-postinstall-") as tmp:
         root = pathlib.Path(tmp)
@@ -30,8 +31,16 @@ def run(existing=None, env_listen=None, rootfs="ro", linked=False):
         mounts = root / "mounts"
         mounts.write_text("rootfs / rootfs rw 0 0\n/dev/root / ext4 {},relatime 0 0\n".format(rootfs))
         lib = root / "libasound.so.2"
-        if linked:
-            lib.symlink_to(VENDOR_LIB)
+        vendor_lib = root / "vendor-alsa"
+        system_lib = root / "system-alsa"
+        if vendor:
+            vendor_lib.touch()
+        if system:
+            system_lib.touch()
+        if linked == "regular":
+            lib.touch()
+        elif linked:
+            lib.symlink_to(vendor_lib)
         stubs = root / "stubs"
         stubs.mkdir()
         # The hook and the generated init remount / and link libasound;
@@ -60,6 +69,8 @@ def run(existing=None, env_listen=None, rootfs="ro", linked=False):
         script = (
             script.replace("/etc/init.d", str(init_dir))
             .replace("/proc/mounts", str(mounts))
+            .replace(VENDOR_LIB, str(vendor_lib))
+            .replace(SYSTEM_LIB, str(system_lib))
             .replace("/lib/libasound.so.2", str(lib))
         )
         try:
@@ -115,6 +126,15 @@ def main():
     check_rootfs("read-only /, link present: hook does not remount", "ro", True, [RW, RO])
     check_rootfs("writable /, link missing: no remount", "rw", False, ["ln"])
     check_rootfs("writable /, link present: nothing to do", "rw", True, [])
+    for linked in (False, True):
+        _, _, calls, _ = run(vendor=False, system=True, linked=linked)
+        links = [call for call in calls if call.startswith("ln ")]
+        assert len(links) == 1 and "/system-alsa " in links[0], calls
+        assert calls[-1] == RO, calls
+    for kwargs in (dict(vendor=False), dict(linked="regular", system=True)):
+        _, _, calls, _ = run(**kwargs)
+        assert calls == [RW, RO], calls
+    print("system ALSA fallback, broken vendor link, missing libraries, existing file: ok")
 
 
 if __name__ == "__main__":

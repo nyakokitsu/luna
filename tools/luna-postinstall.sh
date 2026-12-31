@@ -68,20 +68,24 @@ pidfile="\$var/luna/luna.pid"
 logfile="\$var/luna/luna.log"
 listen='$listen'
 libasound=/lib/libasound.so.2
-vendor_libasound=/system/vendor/quasar/libs/libasound.so.2
+alsa_source=/system/vendor/quasar/libs/libasound.so.2
+# Street firmware can provide the standard system library only. Resolve it
+# on each boot so a firmware change cannot leave a dangling vendor link.
+if [ ! -f "\$alsa_source" ]; then
+  alsa_source=/usr/lib/libasound.so.2
+fi
 
-# Link the vendor ALSA library once. / is read-only after boot: remount it only
-# when the link is missing, and put it back.
-if [ "\$(readlink "\$libasound" 2>/dev/null || true)" != "\$vendor_libasound" ]; then
+# Never replace a working system library or link, including on merged /usr.
+if [ -f "\$alsa_source" ] && [ ! -e "\$libasound" ]; then
   rootfs=\$(awk '\$2 == "/" { o = \$4 } END { print o }' /proc/mounts 2>/dev/null || true)
   case ",\$rootfs," in
     *,ro,*)
       if mount -o remount,rw /; then
-        ln -sf "\$vendor_libasound" "\$libasound" || echo "cannot link \$libasound" >&2
+        ln -sf "\$alsa_source" "\$libasound" || echo "cannot link \$libasound" >&2
         mount -o remount,ro / || true
       fi
       ;;
-    *) ln -sf "\$vendor_libasound" "\$libasound" || echo "cannot link \$libasound" >&2 ;;
+    *) ln -sf "\$alsa_source" "\$libasound" || echo "cannot link \$libasound" >&2 ;;
   esac
 fi
 

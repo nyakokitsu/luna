@@ -3,34 +3,47 @@ mod hardware;
 
 use luna::{LedTopology, StationSpec};
 
-// Station Street (mango) exposes four RGB ring LEDs and three RGB logo LEDs
-// through sysfs. Both zones carry a firmware trigger (`ledfb-ring` /
-// `ledfb-logo`), so they are only advertised together with the backend that
-// detaches and restores those triggers.
-const CAPABILITIES: &[&str] = &[
+// Some Street revisions have only a logo and a separate charge indicator.
+// The red charge LEDs are not a four-pixel RGB ring.
+const LOGO: &[&str] = &["led.logo", "led.logo.rgb", "led.logo.3", "led.pattern.v1"];
+const RING_AND_LOGO: &[&str] = &[
     "led.ring.rgb",
     "led.ring.4",
     "led.logo",
+    "led.logo.rgb",
     "led.logo.3",
     "led.pattern.v1",
 ];
 
 pub fn spec() -> StationSpec {
+    spec_for(hardware::has_ring(std::path::Path::new(hardware::LED_ROOT)))
+}
+
+fn spec_for(has_ring: bool) -> StationSpec {
+    let ring_count = if has_ring { hardware::RING_COUNT } else { 0 };
     StationSpec {
         model: "mango",
         led_profile: "mango",
-        led_count: 4,
+        led_count: if has_ring {
+            ring_count
+        } else {
+            hardware::LOGO_COUNT
+        },
         led_topology: LedTopology {
-            ring_count: 4,
+            ring_count,
             has_logo: true,
-            logo_count: 3,
+            logo_count: hardware::LOGO_COUNT,
         },
         color_order: luna::ColorOrder::Rgb,
         led_calibration: None,
-        create_led_backend: hardware::create_led_backend,
+        create_led_backend: if has_ring {
+            hardware::create_led_backend::<true>
+        } else {
+            hardware::create_led_backend::<false>
+        },
         create_microphone_backend: || None,
         create_clock_backend: || None,
-        capabilities: CAPABILITIES,
+        capabilities: if has_ring { RING_AND_LOGO } else { LOGO },
         input_actions: &[],
         input_gestures: &[],
         gpio_inputs: &[],
