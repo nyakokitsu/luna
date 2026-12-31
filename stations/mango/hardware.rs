@@ -1,15 +1,14 @@
 //! Station Street (mango) RGB sysfs channels.
 //!
-//! `/sys/class/leds/mango:{red,green,blue}:ring1..4` and
-//! `/sys/class/leds/mango:{red,green,blue}:logo0..2` exist, but both zones
-//! start under a firmware trigger (`ledfb-ring` / `ledfb-logo`). A direct
+//! `/sys/class/leds/mango:{red,green,blue}:logo0..2` is present on both
+//! revisions. `ring1..4` is optional as a whole. Each zone starts under
+//! a firmware trigger (`ledfb-ring` / `ledfb-logo`). A direct
 //! `brightness` write is ignored until the trigger is detached, so this
 //! backend saves the original brightness and trigger of a zone, writes with
 //! the trigger set to `none`, and puts both back when the indicator is
 //! released. It never takes over a zone that another writer has changed.
 //!
-//! The framebuffer devices (`/dev/fb0` ring 4x1, `/dev/fb1` logo 3x1) do not
-//! mirror into the sysfs LEDs on this firmware, so sysfs is the usable route.
+//! Framebuffer numbering and sizes do not identify the RGB zones.
 
 use anyhow::{bail, Result};
 use luna::LedBackend;
@@ -19,14 +18,26 @@ use std::{
     sync::Mutex,
 };
 
-const RING_COUNT: usize = 4;
-const LOGO_COUNT: usize = 3;
+pub(super) const LED_ROOT: &str = "/sys/class/leds";
+pub(super) const RING_COUNT: usize = 4;
+pub(super) const LOGO_COUNT: usize = 3;
 /// Ring nodes are numbered from 1 (`ring1..ring4`), logo nodes from 0.
 const RING_FIRST: usize = 1;
 const LOGO_FIRST: usize = 0;
 
-pub fn create_led_backend() -> Result<Box<dyn LedBackend>> {
-    Ok(Box::new(Indicators::open(Path::new("/sys/class/leds"))?))
+// Only a completely absent ring is optional. If even one RGB node is
+// present or unreadable, validate the entire ring when opening the backend.
+pub(super) fn has_ring(root: &Path) -> bool {
+    (RING_FIRST..RING_FIRST + RING_COUNT).any(|i| {
+        ["red", "green", "blue"].iter().any(|c| {
+            let path = root.join(format!("mango:{c}:ring{i}"));
+            !matches!(fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        })
+    })
+}
+
+pub(super) fn create_led_backend<const WITH_RING: bool>() -> Result<Box<dyn LedBackend>> {
+    Ok(Box::new(Indicators::open(Path::new(LED_ROOT), WITH_RING)?))
 }
 
 struct Saved {
@@ -36,6 +47,7 @@ struct Saved {
 
 struct Indicators {
     root: PathBuf,
+    has_ring: bool,
     ring: Mutex<Option<Saved>>,
     logo: Mutex<Option<Saved>>,
 }
@@ -67,14 +79,16 @@ impl Indicators {
             .collect()
     }
 
-    fn open(root: &Path) -> Result<Self> {
+    fn open(root: &Path, has_ring: bool) -> Result<Self> {
         let out = Self {
             root: root.into(),
+            has_ring,
             ring: Mutex::new(None),
             logo: Mutex::new(None),
         };
+        let ring_count = if has_ring { RING_COUNT } else { 0 };
         for p in out
-            .paths("ring", RING_COUNT, RING_FIRST)
+            .paths("ring", ring_count, RING_FIRST)
             .into_iter()
             .chain(out.paths("logo", LOGO_COUNT, LOGO_FIRST))
         {
@@ -147,6 +161,9 @@ impl Indicators {
 
 impl LedBackend for Indicators {
     fn show(&self, frame: &[u8]) -> Result<()> {
+        if !self.has_ring {
+            bail!("mango has no RGB ring");
+        }
         self.write("ring", RING_COUNT, RING_FIRST, frame, &self.ring)
     }
 
@@ -188,7 +205,12 @@ mod tests {
     #[test]
     fn zones_are_separate_and_restore_original_state() {
         let root = fixture("zones");
-        let b = Indicators::open(&root).unwrap();
+        assert!(has_ring(&root));
+        let spec = super::super::spec_for(has_ring(&root));
+        assert_eq!(spec.led_topology.ring_count, 4);
+        assert!(spec.capabilities.contains(&"led.ring.rgb"));
+        assert!(spec.capabilities.contains(&"led.logo.rgb"));
+        let b = Indicators::open(&root, has_ring(&root)).unwrap();
         b.show(&vec![42; RING_COUNT * 3]).unwrap();
         assert_eq!(
             fs::read_to_string(root.join("mango:red:logo0/brightness")).unwrap(),
@@ -211,6 +233,55 @@ mod tests {
     }
 
     #[test]
+    fn logo_only_keeps_charge_and_white_channels_untouched() {
+        let root = fixture("logo-only");
+        for i in 1..=4 {
+            for c in ["red", "green", "blue"] {
+                fs::remove_dir_all(root.join(format!("mango:{c}:ring{i}"))).unwrap();
+            }
+        }
+        let extra = [
+            "mango:red:charge0",
+            "mango:charge:sync",
+            "mango:white:logo0",
+        ];
+        for name in extra {
+            let dir = root.join(name);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("brightness"), "45").unwrap();
+            fs::write(dir.join("trigger"), "[original]").unwrap();
+        }
+        assert!(!has_ring(&root));
+        let spec = super::super::spec_for(has_ring(&root));
+        assert_eq!(spec.led_count, 3);
+        assert_eq!(spec.led_topology.ring_count, 0);
+        assert_eq!(spec.led_topology.logo_count, 3);
+        assert!(spec.capabilities.contains(&"led.logo.rgb"));
+        assert!(spec.capabilities.contains(&"led.logo.3"));
+        assert!(!spec.capabilities.iter().any(|s| s.starts_with("led.ring")));
+        let b = Indicators::open(&root, has_ring(&root)).unwrap();
+        assert!(b.show(&[0; 12]).is_err());
+        b.show_logo(&[31; 9]).unwrap();
+        let red = root.join("mango:red:logo0/brightness");
+        assert_eq!(fs::read_to_string(&red).unwrap(), "31");
+        b.restore_logo_trigger().unwrap();
+        assert_eq!(fs::read_to_string(&red).unwrap(), "17");
+        for name in extra {
+            assert_eq!(
+                fs::read_to_string(root.join(name).join("brightness")).unwrap(),
+                "45"
+            );
+            assert_eq!(
+                fs::read_to_string(root.join(name).join("trigger")).unwrap(),
+                "[original]"
+            );
+        }
+        fs::remove_file(root.join("mango:red:logo2/trigger")).unwrap();
+        assert!(Indicators::open(&root, has_ring(&root)).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn accepts_both_trigger_spellings() {
         assert_eq!(selected("[ledfb-ring] none").unwrap(), "ledfb-ring");
         assert_eq!(selected("ledfb-ring\n").unwrap(), "ledfb-ring");
@@ -222,18 +293,19 @@ mod tests {
     #[test]
     fn validates_layout_and_lengths() {
         let root = fixture("validate");
-        let b = Indicators::open(&root).unwrap();
+        let b = Indicators::open(&root, has_ring(&root)).unwrap();
         assert!(b.show(&[0; RING_COUNT * 3 - 1]).is_err());
         assert!(b.show_logo(&[0; LOGO_COUNT * 3 + 1]).is_err());
-        fs::remove_file(root.join("mango:blue:ring4/brightness")).unwrap();
-        assert!(Indicators::open(&root).is_err());
+        fs::remove_dir_all(root.join("mango:red:ring1")).unwrap();
+        assert!(has_ring(&root));
+        assert!(Indicators::open(&root, has_ring(&root)).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn does_not_overwrite_a_new_owner() {
         let root = fixture("owner");
-        let b = Indicators::open(&root).unwrap();
+        let b = Indicators::open(&root, has_ring(&root)).unwrap();
         b.show(&[42; RING_COUNT * 3]).unwrap();
         fs::write(root.join("mango:red:ring1/brightness"), "99").unwrap();
         b.restore_ring_trigger().unwrap();

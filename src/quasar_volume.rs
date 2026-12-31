@@ -31,12 +31,32 @@ const MAX_FRAME: usize = 4 << 20;
 static VERIFIED: OnceLock<bool> = OnceLock::new();
 static PORTS: OnceLock<(u16, u16)> = OnceLock::new();
 
+// Street's DT compatible is shared with other A1 boards. Require the
+// exact hardware model and the firmware that acknowledged 50 -> 0 -> 50
+// on the logical state stream. A mixer-only change leaves that state stale.
+fn verified_mango(build: &str, compatible: &[u8], model: &[u8]) -> bool {
+    build == "0.380.1.18.4961649136.20261217.104"
+        && compatible.strip_suffix(b"\0").unwrap_or(compatible) == b"amlogic,a1"
+        && model.strip_suffix(b"\0").unwrap_or(model) == b"Yandex Station Mango DVT"
+}
+
+pub(super) fn mango_logical_volume() -> bool {
+    static MANGO: OnceLock<bool> = OnceLock::new();
+    *MANGO.get_or_init(|| {
+        verified_mango(
+            fs::read_to_string(VERSION_PATH).unwrap_or_default().trim(),
+            &fs::read(COMPATIBLE_PATH).unwrap_or_default(),
+            &fs::read("/proc/device-tree/model").unwrap_or_default(),
+        )
+    })
+}
+
 fn verified() -> bool {
     *VERIFIED.get_or_init(|| {
         let build = fs::read_to_string(VERSION_PATH).unwrap_or_default();
         let build = build.trim();
         let compatible = fs::read(COMPATIBLE_PATH).unwrap_or_default();
-        verified_build(build, &compatible)
+        mango_logical_volume() || verified_build(build, &compatible)
     })
 }
 
@@ -379,6 +399,33 @@ pub fn set(percent: u8) -> Result<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn street_requires_exact_model_board_and_qualified_build() {
+        let build = "0.380.1.18.4961649136.20261217.104";
+        let board = b"amlogic,a1\0";
+        let model = b"Yandex Station Mango DVT\0";
+        assert!(verified_mango(build, board, model));
+        assert!(verified_mango(
+            build,
+            b"amlogic,a1",
+            b"Yandex Station Mango DVT"
+        ));
+        assert!(!verified_mango("", board, model));
+        assert!(!verified_mango(
+            "0.380.1.18.4961649136.20261217.105",
+            board,
+            model
+        ));
+        assert!(!verified_mango(build, b"amlogic,a10\0", model));
+        assert!(!verified_mango(
+            build,
+            board,
+            b"Yandex Station Mango DVT2\0"
+        ));
+        assert!(!verified_mango(build, board, b""));
+        assert!(!verified_build(build, board));
+    }
 
     #[test]
     fn lite2_clock_board_accepts_any_nonempty_firmware_with_exact_dt_entry() {

@@ -50,10 +50,14 @@ mod manifest_cache;
 mod media;
 #[path = "native_player.rs"]
 mod native_player;
+#[path = "play_pause.rs"]
+mod play_pause;
 #[path = "providers.rs"]
 mod providers;
 #[path = "quasar_volume.rs"]
 mod quasar_volume;
+#[path = "street_mask.rs"]
+mod street_mask;
 #[path = "volume_io.rs"]
 mod volume_io;
 #[path = "yam_binary.rs"]
@@ -1023,6 +1027,7 @@ struct App {
     speech_readers: Arc<Mutex<HashMap<String, (String, Arc<Mutex<media::SpeechSubscription>>)>>>,
     speech_hub: media::SpeechHub,
     speech_claims: Arc<Mutex<HashMap<String, (String, String, String, Instant, bool)>>>,
+    play_pause_readers: play_pause::Readers,
     alice_readers:
         Arc<Mutex<HashMap<String, (String, Arc<std::sync::Mutex<alice_input::AliceReader>>)>>>,
     providers: Arc<Mutex<providers::Broker>>,
@@ -4729,6 +4734,7 @@ async fn run_binary(
     if revoke {
         app.speech_readers.lock().await.remove(&id);
         app.alice_readers.lock().await.remove(&id);
+        app.play_pause_readers.lock().await.remove(&id);
         app.speech_claims.lock().await.remove(&id);
     }
     result
@@ -5498,6 +5504,7 @@ async fn revoke_runtime(app: &App, id: &str, expected: &str) {
     if revoke {
         app.speech_readers.lock().await.remove(id);
         app.alice_readers.lock().await.remove(id);
+        app.play_pause_readers.lock().await.remove(id);
         app.speech_claims.lock().await.remove(id);
     }
 }
@@ -5921,6 +5928,11 @@ fn set_volume_via_maind(percent: u8, muted: bool) -> Result<()> {
 }
 
 fn current_volume() -> Result<u8> {
+    // On the qualified Street the fallback may report 0 while the physical
+    // buttons still start at 50. Never publish that mismatch to a sender.
+    if quasar_volume::mango_logical_volume() {
+        return quasar_volume::get();
+    }
     // Quasar's logical level is the one the buttons, the ring and Alice use.
     if let Ok(percent) = quasar_volume::get() {
         return Ok(percent);
@@ -5929,6 +5941,11 @@ fn current_volume() -> Result<u8> {
 }
 
 fn set_volume_backend(percent: u8, muted: bool) -> Result<u8> {
+    if !muted && quasar_volume::mango_logical_volume() {
+        // A missing acknowledgement must not cause a second independent
+        // write through volume_manager or Master. Preserve explicit mute.
+        return quasar_volume::set(percent);
+    }
     // Quasar keeps the logical level that the buttons, the ring and Alice use.
     // Only its native VolumeSet updates it, so prefer that path on verified
     // firmware and fall back to maind/VQE, then ALSA.
@@ -6813,6 +6830,9 @@ pub fn run() -> Result<()> {
 }
 
 pub fn run_with_station(station: Option<StationSpec>) -> Result<()> {
+    if station.as_ref().is_some_and(|s| s.model == "mango") && street_mask::guard_requested() {
+        return street_mask::guard();
+    }
     if let Some(result) = crate::media_output::dispatch(station.map(|s| s.model)) {
         return result;
     }
@@ -6985,9 +7005,10 @@ async fn run_gateway(station: Option<StationSpec>) -> Result<()> {
             device.features.push("audio.stream.v1".into());
         }
     }
+    let speech_hub = media::SpeechHub::for_model(&device.model);
     if crate::owner::enabled() {
         device.features.push("owner.tools.v1".into());
-        if ipc_endpoint("aliced").is_ok() {
+        if ipc_endpoint(speech_hub.service()).is_ok() {
             device.features.push("owner.speech.phase.v1".into());
         }
     }
@@ -7010,8 +7031,9 @@ async fn run_gateway(station: Option<StationSpec>) -> Result<()> {
         )?)),
         runtime_tokens: Arc::new(Mutex::new(HashMap::new())),
         speech_readers: Arc::new(Mutex::new(HashMap::new())),
-        speech_hub: media::SpeechHub::default(),
+        speech_hub,
         alice_readers: Arc::new(Mutex::new(HashMap::new())),
+        play_pause_readers: Default::default(),
         speech_claims: Arc::new(Mutex::new(HashMap::new())),
         providers: Arc::new(Mutex::new(providers::Broker::default())),
         custom_web: Arc::new(Mutex::new(HashMap::new())),
@@ -7165,6 +7187,10 @@ async fn run_gateway(station: Option<StationSpec>) -> Result<()> {
             .route("/api/runtime/:id/media", get(media::capabilities))
             .route("/api/runtime/:id/input/alice/next", post(alice_input::next))
             .route(
+                "/api/runtime/:id/input/play-pause/next",
+                post(play_pause::next),
+            )
+            .route(
                 "/api/runtime/:id/native-player/pause",
                 post(media::native_pause),
             )
@@ -7247,7 +7273,7 @@ async fn run_gateway(station: Option<StationSpec>) -> Result<()> {
         if crate::owner::enabled() {
             router = router
                 .merge(crate::owner::router(app.root.clone()))
-                .merge(owner_phase_router());
+                .merge(owner_phase_router(&app.speech_hub));
         }
     }
     let router = router
@@ -7591,7 +7617,7 @@ fn phase_metadata(event: serde_json::Value) -> serde_json::Value {
     serde_json::json!({"phase":phase,"initial_snapshot":event.get("initial_snapshot").and_then(|v|v.as_bool()).unwrap_or(true)})
 }
 
-fn owner_phase_router() -> Router {
+fn owner_phase_router(hub: &media::SpeechHub) -> Router {
     async fn phase(
         State(reader): State<Arc<Mutex<media::SpeechSubscription>>>,
     ) -> Result<Json<serde_json::Value>, ApiError> {
@@ -7605,9 +7631,7 @@ fn owner_phase_router() -> Router {
     }
     Router::new()
         .route("/api/owner/phase", get(phase))
-        .with_state(Arc::new(Mutex::new(
-            media::SpeechHub::default().subscribe(),
-        )))
+        .with_state(Arc::new(Mutex::new(hub.subscribe())))
 }
 
 async fn shutdown_signal() {
@@ -8857,6 +8881,7 @@ mod lifecycle_tests {
             speech_readers: Arc::new(Mutex::new(HashMap::new())),
             speech_hub: media::SpeechHub::default(),
             alice_readers: Arc::new(Mutex::new(HashMap::new())),
+            play_pause_readers: Default::default(),
             speech_claims: Arc::new(Mutex::new(HashMap::new())),
             providers: Arc::new(Mutex::new(providers::Broker::default())),
             custom_web: Arc::new(Mutex::new(HashMap::new())),

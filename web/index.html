@@ -80,6 +80,7 @@ textarea.in{font:13px/1.5 var(--mono);resize:vertical;min-height:64px}
 .device-photo{width:168px;height:168px;display:grid;place-items:center;overflow:hidden;border:1px solid var(--line);border-radius:18px;background:radial-gradient(120% 120% at 50% 15%,var(--surf2),var(--bg))}
 .device-photo img{width:100%;height:100%;object-fit:contain;display:block}
 .device-photo svg{width:88px;height:88px;color:var(--line)}
+.device-photo svg[hidden]{display:none}
 .device-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .device-head h3{font-size:21px}
 .with-i{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
@@ -207,6 +208,12 @@ aside{position:fixed;z-index:30;left:0;top:0;width:272px;transform:translateX(-1
 .hero{grid-template-columns:1fr;justify-items:center;text-align:center}.hero .sws,.hero .row{justify-content:center}
 .tools{top:58px}.pill span{display:none}
 .device{grid-template-columns:1fr;justify-items:start}.device-photo{width:132px;height:132px}.metrics{gap:22px}}
+@media(max-width:380px){
+main{min-width:0}
+#v-overview .card{padding:16px}
+.qa-vol{max-width:100%}.qa-vol input{min-width:0}
+.device{grid-template-columns:minmax(0,1fr)}.device>div+div{min-width:0}
+.device-head h3{font-size:18px}.metrics{gap:14px}}
 @media(prefers-reduced-motion:reduce){*,::before,::after{animation-duration:.01ms!important;animation-delay:0s!important;transition-duration:.01ms!important;scroll-behavior:auto!important}}
 </style>
 </head>
@@ -691,6 +698,8 @@ function renderMetrics(){
   if(volume!==null)rows.push(['Громкость',volume+'%']);
   const temp=sensors.find(s=>s&&s.kind==='temperature'&&typeof s.value==='number'&&isFinite(s.value));
   if(temp)rows.push(['Температура',Math.round(temp.value)+' °C']);
+  const battery=sensors.find(s=>s&&s.kind==='battery'&&s.unit==='percent'&&Number.isFinite(s.value)&&s.value>=0&&s.value<=100);
+  if(battery)rows.push(['Заряд',Math.round(battery.value)+'%']);
   $('#dev-metrics').innerHTML=rows.map(([k,v])=>'<li><span>'+esc(k)+'</span><b>'+esc(v)+'</b></li>').join('');
   $('#dev-metrics').hidden=!rows.length;
 }
@@ -698,14 +707,49 @@ function imageBase(){
   const endpoint=telemetryState.endpoint||'https://stats.x-servers.ru/v1/luna/events';
   return endpoint.replace(/\/events\/?$/,'');
 }
+// The remote mango.webp shows a different station. Keep a Street illustration
+// in the single-file UI so it is available offline too.
+const streetImage='data:image/svg+xml;charset=utf-8,'+encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="336" height="336" viewBox="0 0 336 336">
+  <defs>
+    <linearGradient id="body">
+      <stop stop-color="#a991ca"/><stop offset=".08" stop-color="#ebd3ff"/><stop offset=".24" stop-color="#c5a5e9"/>
+      <stop offset=".58" stop-color="#9376b2"/><stop offset=".81" stop-color="#8568a4"/><stop offset="1" stop-color="#b491d5"/>
+    </linearGradient>
+    <linearGradient id="cap" x2="0" y2="1"><stop stop-color="#6b6b6c"/><stop offset="1" stop-color="#333335"/></linearGradient>
+    <linearGradient id="panel" x2="1" y2=".2"><stop stop-color="#323235"/><stop offset="1" stop-color="#171719"/></linearGradient>
+    <radialGradient id="shadow"><stop stop-opacity=".6"/><stop offset="1" stop-opacity="0"/></radialGradient>
+    <radialGradient id="glow"><stop stop-color="#a44dff"/><stop offset="1" stop-color="#9143ff" stop-opacity="0"/></radialGradient>
+    <pattern id="mesh" patternUnits="userSpaceOnUse" width="8" height="8" patternTransform="rotate(-8) scale(.8)">
+      <path d="M-2 2l4 4 4-4 4 4M-2-2l4 4 4-4 4 4M-2 6l4 4 4-4 4 4" fill="none" stroke="#291935" stroke-opacity=".68" stroke-width="2.1"/>
+      <path d="M0 3l2 2 2-2m0 4 2-2 2 2M4 3l2-2 2 2M0 7l2 2 2-2" fill="none" stroke="#ffedff" stroke-opacity=".45" stroke-width="1.2"/>
+    </pattern>
+    <path id="shell" d="M114 65Q114 44 131 41Q162 36 193 41Q210 44 210 65V267Q210 287 194 291Q162 298 130 291Q114 287 114 267Z"/>
+  </defs>
+  <ellipse cx="176" cy="292" rx="98" ry="17" fill="url(#shadow)"/>
+  <path d="M205 132Q235 113 235 135Q235 145 206 138" stroke="#161618" stroke-width="6" fill="none"/>
+  <path d="M205 130Q235 111 235 133Q235 143 206 136" stroke="#777" stroke-width="1.4" fill="none"/>
+  <rect x="121" y="46" width="82" height="248" rx="13" fill="#141415"/>
+  <use href="#shell" fill="url(#body)"/><use href="#shell" fill="url(#mesh)"/>
+  <path d="M120 47Q122 38 134 37H190Q202 38 204 47Q194 54 162 54Q130 54 120 47" fill="#111113"/>
+  <ellipse cx="162" cy="42" rx="40" ry="7" fill="url(#cap)"/>
+  <ellipse cx="162" cy="41" rx="30" ry="4.3" fill="#414144"/>
+  <rect x="149" y="120" width="26" height="99" rx="13" fill="url(#panel)" stroke="#101013" stroke-width="1.8"/>
+  <path d="M151 133Q151 121 163 121" fill="none" stroke="#747474" stroke-width="1.6"/>
+  <g stroke="#c9c8c9" stroke-width="1.8" stroke-linecap="round">
+    <path d="M159 131l6 6m-6 0 6-6m-3 16v6m-3 36h6m-3-3v6m-3 13h6"/>
+  </g>
+  <circle cx="162" cy="170" r="20" fill="url(#glow)" opacity=".8"/>
+  <circle cx="162" cy="170" r="8" fill="#c59aff"/>
+  <path d="M156.5 172q2-6 5.5-6t5.5 6q-5.5 4-11 0" fill="#40285c"/>
+</svg>`);
 function setDevicePhoto(model){
   const img=$('#dev-img'),fallback=$('#dev-fb');
-  img.hidden=true;fallback.hidden=false;img.removeAttribute('src');
+  img.hidden=true;fallback.removeAttribute('hidden');img.removeAttribute('src');
   if(!model)return;
   img.alt='Станция '+modelName(model);
-  img.onload=()=>{img.hidden=false;fallback.hidden=true};
-  img.onerror=()=>{img.hidden=true;fallback.hidden=false};
-  img.src=imageBase()+'/models/'+encodeURIComponent(model)+'.webp';
+  img.onload=()=>{img.hidden=false;fallback.setAttribute('hidden','')};
+  img.onerror=()=>{img.hidden=true;fallback.removeAttribute('hidden')};
+  img.src=model==='mango'?streetImage:imageBase()+'/models/'+encodeURIComponent(model)+'.webp';
 }
 async function sendDevice(){
   try{
@@ -741,7 +785,10 @@ async function sendDevice(){
   }catch(e){setStatus(false);$('#dev-id').textContent=e.message}
 }
 async function loadSensors(){
-  try{const r=await fetchApi('/sensors');if(!r.response.ok)return;const list=testJson(r.text);if(!Array.isArray(list))return;sensors=list;renderMetrics()}catch(_){}
+  let list;
+  try{const r=await fetchApi('/sensors');if(r.response.ok)list=testJson(r.text)}catch(_){}
+  sensors=Array.isArray(list)?list:[];
+  renderMetrics();
 }
 async function loadVolume(){
   try{
@@ -1299,6 +1346,12 @@ buildLedCanvas({ring_count:0,has_logo:false,logo_count:0});drawSwatches();buildE
 sendDevice();loadRoom();loadVolume();loadSensors();loadSettings();loadTelemetry();loadIdentity();loadMesh();refreshCustomWebTabs();refreshPluginIds();
 setInterval(()=>{refreshCustomWebTabs();refreshPluginIds()},5000);
 setInterval(renderUptime,60000);
+function refreshBattery(){
+  if(!document.hidden&&$('#v-overview').classList.contains('on')&&dev?.features?.includes('battery.sysfs'))loadSensors();
+}
+setInterval(refreshBattery,60000);
+document.addEventListener('visibilitychange',refreshBattery);
+window.addEventListener('hashchange',refreshBattery);
 </script>
 </body>
 </html>
